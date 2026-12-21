@@ -273,6 +273,9 @@ contract CorePoWHAirdrop {
             address to = tos[i];
             uint256 amount = amounts[i];
             require(to != address(0), "recipient zero");
+            // WJ.transfer 对 address(0) / WJ 合约本身会触发「解包退回调用方」，对本体合约则只是内部记账；
+            // 两者都会让 Payment 成功但资金未到账、最终余额校验 revert，故录入阶段直接拒绝。
+            require(to != address(this) && to != wj, "recipient is contract");
             require(amount > 0, "amount zero");
             require(!_seen[batchId][to], "duplicate recipient");
             _seen[batchId][to] = true;

@@ -172,6 +172,15 @@ test("录入：仅录入人可开期/追加，重复地址与零值被拒，Draf
   // 零金额 / 零地址
   await expectRevert(airdrop.connect(recorder).appendEntries(id, [await addr(carol)], [0]), "amount zero");
   await expectRevert(airdrop.connect(recorder).appendEntries(id, [ethers.ZeroAddress], [1]), "recipient zero");
+  // 收款地址为 WJ 合约或发放合约自身
+  await expectRevert(
+    airdrop.connect(recorder).appendEntries(id, [await wj.getAddress()], [1]),
+    "recipient is contract"
+  );
+  await expectRevert(
+    airdrop.connect(recorder).appendEntries(id, [await airdrop.getAddress()], [1]),
+    "recipient is contract"
+  );
   // 超批次上限
   const ca = await addr(carol);
   const many = Array.from({ length: 201 }, () => ca);
