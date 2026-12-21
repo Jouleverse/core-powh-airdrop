@@ -8,7 +8,9 @@
   },
   "scripts": {
     "compile": "node scripts/compile.js",
-    "test": "node test/airdrop.test.js"
+    "test": "node test/airdrop.test.js",
+    "test:tool": "node scripts/verify_calldata_tool.js",
+    "sync-abi": "node scripts/sync_abi.js"
   },
   "keywords": [],
   "author": "",

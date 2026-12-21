@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CorePoWHAirdrop · calldata 构建/复核工具</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --fg:#1f2328; --ok:#1a7f37; --bad:#cf222e; --mute:#656d76; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans SC",sans-serif; color:var(--fg); background:#fff; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 10px; }
+  .sub { color:var(--mute); margin-bottom:16px; }
+  fieldset { border:1px solid var(--bd); border-radius:8px; padding:14px; margin:0 0 16px; }
+  legend { font-weight:600; padding:0 6px; }
+  label { display:inline-block; font-size:12px; color:var(--mute); margin:0 12px 8px 0; }
+  input[type=text], input[type=number], textarea { width:100%; border:1px solid var(--bd); border-radius:6px; padding:7px 9px; font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  input[type=text]:focus, textarea:focus { outline:2px solid #0969da33; border-color:#0969da; }
+  .grid { display:flex; flex-wrap:wrap; gap:0 12px; }
+  .grid > div { flex:1 1 180px; }
+  textarea { resize:vertical; }
+  button { border:1px solid var(--bd); background:var(--bg); border-radius:6px; padding:6px 12px; font-size:13px; cursor:pointer; }
+  button:hover { background:#eaeef2; }
+  button.primary { background:#0969da; border-color:#0969da; color:#fff; }
+  button.primary:hover { background:#0860c4; }
+  button.mini { padding:1px 7px; font-size:11px; margin-left:8px; }
+  .actions { margin:10px 0 0; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .banner { border-radius:6px; padding:8px 10px; margin-bottom:16px; font-size:12.5px; border:1px solid var(--bd); background:var(--bg); }
+  .banner.ok { border-color:#1a7f3755; background:#dafbe1; color:#116329; }
+  .banner.bad { border-color:#cf222e55; background:#ffebe9; color:#a40e26; }
+  .mono { font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre-wrap; word-break:break-all; background:var(--bg); border:1px solid var(--bd); border-radius:6px; padding:10px; min-height:2.4em; }
+  .mono.ok { color:var(--ok); }
+  .mono.bad { color:var(--bad); }
+  #stepsOut .step { border:1px solid var(--bd); border-radius:6px; padding:9px 10px; margin-bottom:9px; background:#fff; }
+  .step-head { margin-bottom:6px; }
+  .step-head .idx { color:var(--mute); }
+  .step-head .note { color:var(--mute); font-size:12px; margin-left:6px; }
+  .row { display:flex; gap:8px; align-items:flex-start; margin-top:4px; }
+  .row .lab { color:var(--mute); font-size:11px; width:64px; flex:0 0 64px; padding-top:2px; }
+  .row .val { flex:1 1 auto; background:#fff; border:1px solid #eaeef2; font-size:12px; padding:3px 6px; border-radius:4px; }
+  .hint { color:var(--mute); font-size:12px; margin-top:8px; }
+  .warn { color:#9a6700; background:#fff8c5; border:1px solid #d4a72c55; border-radius:6px; padding:8px 10px; font-size:12.5px; margin-bottom:16px; }
+</style>
+</head>
+<body>
+
+<h1>CorePoWHAirdrop · calldata 构建 / 解码复核工具</h1>
+<div class="sub">JIPS#16 配套纯前端工具：读批次数据与链上状态 → 生成转入 / 录入 / 发布 / 执行 calldata → 解码复核，再交多签签名。单文件、无后端、不联网。</div>
+
+<div id="banner" class="banner">正在加载 ethers…</div>
+
+<div class="warn">⚠️ 本页只生成和校验 calldata，<b>不连接钱包、不签名、不广播</b>。私钥/助记词永远不要粘贴到任何网页里。</div>
+
+<fieldset>
+  <legend>1. 批次数据</legend>
+  <div class="grid">
+    <div><label>chainId</label><input id="chainId" type="text" value="1" /></div>
+    <div><label>合约地址</label><input id="contract" type="text" placeholder="0x…" /></div>
+    <div><label>batchId</label><input id="batchId" type="text" placeholder="openBatch 后回填" /></div>
+    <div><label>dataUri</label><input id="uri" type="text" placeholder="https://github.com/…" /></div>
+  </div>
+  <label style="display:block;margin-top:6px">批次 JSON（可只写 entries；金额单位 wei，1 J = 1e18）
+    <input id="fileInput" type="file" accept=".json,application/json" style="width:auto;margin-left:8px" />
+  </label>
+  <textarea id="batchJson" rows="8" spellcheck="false" placeholder='{"entries":[["0x1111…","1000000000000000000"],["0x2222…","2500000000000000000"]]}'></textarea>
+  <div class="actions">
+    <button id="btnHash" class="primary">校验并计算 dataHash</button>
+    <span class="hint" id="planHint"></span>
+  </div>
+  <div style="margin-top:10px"><div class="hint">校验结果</div><div id="validationOut" class="mono">—</div></div>
+  <div style="margin-top:8px"><div class="hint">dataHash（keccak256 规范 JSON，publish 用）</div><div id="hashOut" class="mono">—</div></div>
+</fieldset>
+
+<fieldset>
+  <legend>2. 生成 calldata</legend>
+  <div class="grid">
+    <div><label>append 分片大小（≤200）</label><input id="chunkSize" type="number" value="50" min="1" max="200" /></div>
+    <div><label>execute 每片条数（≤200）</label><input id="maxEntries" type="number" value="200" min="1" max="200" /></div>
+  </div>
+  <div class="actions">
+    <label style="margin:0"><input id="includeOpen" type="checkbox" /> 含 openBatch（新期第一步）</label>
+    <label style="margin:0"><input id="withConfirm" type="checkbox" /> 执行前附 confirm</label>
+  </div>
+  <div class="actions">
+    <button id="btnPlan" class="primary">生成整期步骤（append / publish / 转入）</button>
+    <button id="btnExec">只生成 confirm / execute</button>
+  </div>
+  <div id="stepsOut" style="margin-top:12px"></div>
+</fieldset>
+
+<fieldset>
+  <legend>3. 解码复核</legend>
+  <textarea id="decodeIn" rows="4" spellcheck="false" placeholder="粘贴 0x… calldata（或含 data 字段的交易 JSON）"></textarea>
+  <div class="actions"><button id="btnDecode" class="primary">解码并对照批次数据</button></div>
+  <div id="decodeOut" class="mono" style="margin-top:10px">—</div>
+</fieldset>
+
+<fieldset>
+  <legend>4. 读链上状态（可选）</legend>
+  <label>RPC URL</label>
+  <input id="rpcUrl" type="text" placeholder="https://…" />
+  <div class="hint">读取 getBatchBasic / getBatchUri / getEntries，并与上面的批次 JSON 对照（条数、地址、金额、dataHash）。</div>
+  <div class="actions"><button id="btnRead" class="primary">读取并对照</button></div>
+  <div id="chainOut" class="mono" style="margin-top:10px">—</div>
+</fieldset>
+
+<div class="hint">
+  数据规范：<code>{"v":1,"chainId":…,"contract":"0x…","batchId":…,"entries":[["0x…","wei"],…]}</code>（字段顺序固定、地址小写、无空白）。详见 <code>docs/calldata-tool.md</code>。
+</div>
+
+<!-- 离线可用：把 ethers.umd.min.js 下载到本目录，把下面 src 改成本地文件 -->
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<script src="./calldata-core.js"></script>
+<script src="./calldata-ui.js"></script>
+</body>
+</html>
