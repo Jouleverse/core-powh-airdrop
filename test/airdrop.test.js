@@ -1,5 +1,6 @@
-// CorePoWHAirdrop 测试套件（ganache + ethers v6，node:test 风格自建断言）
-// 覆盖：角色权限 / 录入 / 冻结 / 资金入口 / 挑战期 / 分片执行 / 失败地址 / cancel / sweep / 超时 / 跨期串行 / 多期复用
+// CorePoWHAirdrop v2 测试套件（接收人确认 · 自动封存 · unseal/forceSeal · 数资分离）
+// 覆盖：角色/参数 / 录入 / publish / unpublish / confirm+双阈值自动seal / 资金入口 /
+//       seal延时 / 分片执行 / 失败地址 / forceSeal / unseal / cancel / sweep / 跨期串行 / 参数快照
 const assert = require("assert");
 const ganache = require("ganache");
 const { ethers } = require("ethers");
@@ -12,9 +13,15 @@ const bytecode = (n) => A[n].bytecode;
 const DAY = 86400;
 const HOUR = 3600;
 
+const S_DRAFT = 0n;
+const S_CONFIRMING = 1n;
+const S_SEALED = 2n;
+const S_CANCELLED = 3n;
+const S_EXECUTED = 4n;
+
 let provider, multisig, wj, airdrop;
-let owner, recorder, recorder2, confirmer, confirmer2, alice, bob, carol, dave, rando;
-let signers = []; // 多签签名人（非 owner 合约本身，是签名人地址）
+let owner, recorder, recorder2, alice, bob, carol, dave, rando, erin;
+let signerByAddr;
 
 const addr = async (s) => (await s.getAddress());
 const exec = async (sig, args, opts = {}) => {
@@ -32,14 +39,10 @@ const bal = async () => ({
   j: await jbal(await airdrop.getAddress()),
   wj: await wj.balanceOf(await airdrop.getAddress()),
 });
+const stateOf = async (id) => (await airdrop.getBatchBasic(id)).state;
 
-// 简单测试注册器
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
-
-function freshAccounts() {
-  return provider.listAccounts().then(() => {});
-}
 
 async function setup() {
   const conn = ganache.provider({
@@ -49,21 +52,23 @@ async function setup() {
   });
   provider = new ethers.BrowserProvider(conn);
   provider.pollingInterval = 50;
-  // 直接用 unlocked accounts 签名
   owner = await provider.getSigner(0);
   recorder = await provider.getSigner(1);
   recorder2 = await provider.getSigner(2);
-  confirmer = await provider.getSigner(3);
-  confirmer2 = await provider.getSigner(4);
-  alice = await provider.getSigner(5);
-  bob = await provider.getSigner(6);
-  carol = await provider.getSigner(7);
-  dave = await provider.getSigner(8);
-  rando = await provider.getSigner(9);
-  signers = [await addr(owner), await addr(recorder), await addr(alice)];
+  alice = await provider.getSigner(3);
+  bob = await provider.getSigner(4);
+  carol = await provider.getSigner(5);
+  dave = await provider.getSigner(6);
+  rando = await provider.getSigner(7);
+  erin = await provider.getSigner(8);
+
+  signerByAddr = new Map();
+  for (const s of [alice, bob, carol, dave, rando, erin, recorder, recorder2, owner]) {
+    signerByAddr.set((await addr(s)).toLowerCase(), s);
+  }
 }
 
-async function deploy(signersList, recordersList, confirmersList) {
+async function deploy(recordersList = null) {
   multisig = await new ethers.ContractFactory(abi("MockMultisig"), bytecode("MockMultisig"), owner).deploy();
   await multisig.waitForDeployment();
   wj = await new ethers.ContractFactory(abi("MockWJ"), bytecode("MockWJ"), owner).deploy();
@@ -71,30 +76,48 @@ async function deploy(signersList, recordersList, confirmersList) {
   airdrop = await new ethers.ContractFactory(abi("CorePoWHAirdrop"), bytecode("CorePoWHAirdrop"), owner).deploy(
     await multisig.getAddress(),
     await wj.getAddress(),
-    signersList,
-    recordersList,
-    confirmersList
+    recordersList || [await addr(recorder)]
   );
   await airdrop.waitForDeployment();
 }
 
-async function newBatch(entries) {
-  await (await airdrop.connect(recorder).openBatch()).wait;
+async function newBatch(entries, from = recorder) {
+  await (await airdrop.connect(from).openBatch()).wait();
   const id = await airdrop.nextBatchId();
-  await (await airdrop.connect(recorder).appendEntries(id, entries.map((e) => e[0]), entries.map((e) => e[1]))).wait;
+  await (await airdrop
+    .connect(from)
+    .appendEntries(id, entries.map((e) => e[0]), entries.map((e) => e[1]))).wait();
   return id;
 }
 
-async function frozenBatch(entries, uri = "https://github.com/Jouleverse/workspace/blob/main/data/x.mediawiki") {
-  const id = await newBatch(entries);
+async function publishBatch(id, uri = "https://github.com/Jouleverse/workspace/blob/main/data/x.mediawiki") {
   const hash = ethers.keccak256(ethers.toUtf8Bytes(uri));
-  await (await airdrop.connect(confirmer).freeze(id, hash, uri)).wait;
+  await (await airdrop.connect(recorder).publish(id, hash, uri)).wait();
+  return hash;
+}
+
+async function publishedBatch(entries, uri) {
+  const id = await newBatch(entries);
+  const hash = await publishBatch(id, uri);
+  return { id, hash };
+}
+
+// 按明细顺序让可用的接收人确认，直到自动封存
+async function sealedBatch(entries, uri) {
+  const { id } = await publishedBatch(entries, uri);
+  for (const [to] of entries) {
+    if ((await stateOf(id)) === S_SEALED) break;
+    const s = signerByAddr.get(to.toLowerCase());
+    if (!s) continue;
+    await (await airdrop.connect(s).confirm(id)).wait();
+  }
+  assert.equal(await stateOf(id), S_SEALED, "sealedBatch: threshold not reached");
   return id;
 }
 
 async function fund(id) {
   const v = await airdrop.getBatchBasic(id);
-  await (await owner.sendTransaction({ to: await airdrop.getAddress(), value: v.total })).wait;
+  await (await owner.sendTransaction({ to: await airdrop.getAddress(), value: v.total })).wait();
 }
 
 const revertText = (e) => {
@@ -123,161 +146,325 @@ const expectRevert = async (p, msg) => {
 
 // ---------------------------------------------------------------------------
 
-test("构造：角色初始名单 + 确认人不得是多签签名人", async () => {
-  await expectRevert(
-    deploy([await addr(alice)], [await addr(recorder)], [await addr(alice)])
-  );
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer), await addr(confirmer2)]);
+test("构造与默认参数：owner=多签，默认阈值 20%/50%，seal 72h / forceSeal 7d", async () => {
+  await deploy();
   assert.equal(await airdrop.owner(), await multisig.getAddress());
   assert.ok(await airdrop.isRecorder(await addr(recorder)));
-  assert.ok(await airdrop.isConfirmer(await addr(confirmer)));
-  assert.ok(await airdrop.isMultisigSigner(await addr(owner)));
+  assert.equal(await airdrop.VERSION(), "2.0.0");
+  assert.equal(await airdrop.addrThresholdBps(), 2000n);
+  assert.equal(await airdrop.amountThresholdBps(), 5000n);
+  assert.equal(await airdrop.sealDelay(), 72n * 3600n);
+  assert.equal(await airdrop.forceSealDelay(), 7n * 86400n);
 });
 
-test("角色管理：仅 owner 可增删，且不能把签名人设为确认人", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
+test("角色与参数管理：仅 owner 可改，非法参数被拒", async () => {
+  await deploy();
   await expectRevert(airdrop.connect(rando).addRecorder(await addr(recorder2)), "not owner");
-  await expectRevert(airdrop.connect(rando).addConfirmer(await addr(confirmer2)), "not owner");
-  await (await exec("addConfirmer", [await addr(confirmer2)])).wait();
-  assert.ok(await airdrop.isConfirmer(await addr(confirmer2)));
-  await expectRevert(exec("addConfirmer", [await addr(alice)]), "confirmer is signer");
-  await (await exec("setSignerFlags", [[await addr(alice)], false])).wait();
-  await (await exec("addConfirmer", [await addr(alice)], { gasLimit: 200000 })).wait();
-  assert.ok(await airdrop.isConfirmer(await addr(alice)));
-  await (await exec("removeConfirmer", [await addr(alice)])).wait();
-  assert.ok(!(await airdrop.isConfirmer(await addr(alice))));
-  await (await exec("removeRecorder", [await addr(recorder)])).wait();
-  assert.ok(!(await airdrop.isRecorder(await addr(recorder))));
+  await expectRevert(airdrop.connect(rando).setConfirmThresholds(3000, 6000), "not owner");
+  await expectRevert(airdrop.connect(rando).setDelays(3600, DAY), "not owner");
+
+  await (await exec("addRecorder", [await addr(recorder2)])).wait();
+  assert.ok(await airdrop.isRecorder(await addr(recorder2)));
+  await (await exec("removeRecorder", [await addr(recorder2)])).wait();
+  assert.ok(!(await airdrop.isRecorder(await addr(recorder2))));
+
+  await expectRevert(exec("setConfirmThresholds", [0, 5000]), "bad addr bps");
+  await expectRevert(exec("setConfirmThresholds", [2000, 10001]), "bad amount bps");
+  await (await exec("setConfirmThresholds", [3000, 6000])).wait();
+  assert.equal(await airdrop.addrThresholdBps(), 3000n);
+  assert.equal(await airdrop.amountThresholdBps(), 6000n);
+
+  await expectRevert(exec("setDelays", [0, DAY]), "bad seal delay");
+  await expectRevert(exec("setDelays", [HOUR, 0]), "bad force seal delay");
+  await (await exec("setDelays", [HOUR, 2 * DAY])).wait();
+  assert.equal(await airdrop.sealDelay(), BigInt(HOUR));
+  assert.equal(await airdrop.forceSealDelay(), BigInt(2 * DAY));
 });
 
-test("录入：仅录入人可开期/追加，重复地址与零值被拒，Draft 可清空", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
+test("录入与发布：校验、发布后不可改、仅录入人可发布", async () => {
+  await deploy();
   await expectRevert(airdrop.connect(rando).openBatch(), "not recorder");
   await (await airdrop.connect(recorder).openBatch()).wait();
   const id = await airdrop.nextBatchId();
   assert.equal(id, 1n);
+
   await expectRevert(
     airdrop.connect(recorder2).appendEntries(id, [await addr(alice)], [100]),
     "not batch recorder"
   );
-  await (await airdrop.connect(recorder).appendEntries(id, [await addr(alice), await addr(bob)], [100, 250])).wait();
+  await (await airdrop.connect(recorder).appendEntries(
+    id,
+    [await addr(alice), await addr(bob)],
+    [100, 250]
+  )).wait();
   let v = await airdrop.getBatchBasic(id);
   assert.equal(v.total, 350n);
   assert.equal(v.count, 2n);
-  // 重复地址
-  await expectRevert(
-    airdrop.connect(recorder).appendEntries(id, [await addr(alice)], [1]),
-    "duplicate recipient"
-  );
-  // 零金额 / 零地址
+
+  // 重复地址 / 零金额 / 零地址 / 合约地址 / 超批量
+  await expectRevert(airdrop.connect(recorder).appendEntries(id, [await addr(alice)], [1]), "duplicate recipient");
   await expectRevert(airdrop.connect(recorder).appendEntries(id, [await addr(carol)], [0]), "amount zero");
   await expectRevert(airdrop.connect(recorder).appendEntries(id, [ethers.ZeroAddress], [1]), "recipient zero");
-  // 收款地址为 WJ 合约或发放合约自身
-  await expectRevert(
-    airdrop.connect(recorder).appendEntries(id, [await wj.getAddress()], [1]),
-    "recipient is contract"
-  );
-  await expectRevert(
-    airdrop.connect(recorder).appendEntries(id, [await airdrop.getAddress()], [1]),
-    "recipient is contract"
-  );
-  // 超批次上限
+  await expectRevert(airdrop.connect(recorder).appendEntries(id, [await wj.getAddress()], [1]), "recipient is contract");
+  await expectRevert(airdrop.connect(recorder).appendEntries(id, [await airdrop.getAddress()], [1]), "recipient is contract");
   const ca = await addr(carol);
   const many = Array.from({ length: 201 }, () => ca);
   await expectRevert(airdrop.connect(recorder).appendEntries(id, many, many.map(() => 1)), "bad batch size");
-  // 清空
-  await (await airdrop.connect(recorder).clearEntries(id)).wait();
+
+  // 空批次不能发布
+  await (await airdrop.connect(recorder).openBatch()).wait();
+  const emptyId = await airdrop.nextBatchId();
+  await expectRevert(airdrop.connect(recorder).publish(emptyId, ethers.ZeroHash, "u"), "empty batch");
+
+  // 非本期录入人不能发布
+  await expectRevert(airdrop.connect(recorder2).publish(id, ethers.ZeroHash, "u"), "not batch recorder");
+
+  const hash = await publishBatch(id);
   v = await airdrop.getBatchBasic(id);
-  assert.equal(v.total, 0n);
-  assert.equal(v.count, 0n);
-  const [tos] = await airdrop.getEntries(id, 0, 10);
-  assert.equal(tos.length, 0);
-  // 清空后可重新录入原地址
-  await (await airdrop.connect(recorder).appendEntries(id, [await addr(alice)], [500])).wait();
-});
-
-test("冻结：确认人校验（非录入人/非签名人/角色），写入 hash 与 URI", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id = await newBatch([[await addr(alice), 1000]]);
-  const uri = "https://github.com/Jouleverse/workspace/blob/main/data/powh-2026-01.mediawiki";
-  const hash = ethers.keccak256(ethers.toUtf8Bytes(uri));
-  // 录入人不能 confirm
-  await expectRevert(airdrop.connect(recorder).freeze(id, hash, uri), "not confirmer");
-  // 签名人不是确认人
-  await expectRevert(airdrop.connect(alice).freeze(id, hash, uri), "not confirmer");
-  // 空批次不能冻结
-  const emptyId = await newBatch2Empty();
-  await expectRevert(airdrop.connect(confirmer).freeze(emptyId, hash, uri), "empty batch");
-  // 正常冻结
-  await (await airdrop.connect(confirmer).freeze(id, hash, uri)).wait();
-  const v = await airdrop.getBatchBasic(id);
-  assert.equal(v.state, 1n);
-  assert.equal(v.total, 1000n);
+  assert.equal(v.state, S_CONFIRMING);
   assert.equal(v.dataHash, hash);
-  assert.equal(await airdrop.getBatchUri(id), uri);
+  assert.equal(await airdrop.getBatchUri(id), "https://github.com/Jouleverse/workspace/blob/main/data/x.mediawiki");
+  assert.ok(v.publishedAt > 0n);
   assert.equal(await airdrop.activeBatchId(), id);
-  // 冻结后不可再追加
+  assert.equal(v.addrThresholdBps, 2000n);
+  assert.equal(v.amountThresholdBps, 5000n);
+
+  // 发布后不可再录入
   await expectRevert(airdrop.connect(recorder).appendEntries(id, [await addr(carol)], [1]), "not draft");
-});
+  await expectRevert(airdrop.connect(recorder).clearEntries(id), "not draft");
 
-test("冻结：确认人不得是本期的录入人（同一地址兼任）", async () => {
-  // 把同一地址同时配置为录入人和确认人
-  await deploy(
-    [await addr(alice)],
-    [await addr(recorder)],
-    [await addr(confirmer), await addr(recorder)]
-  );
-  const id = await newBatch([[await addr(bob), 100]]);
+  // 新开批次被活跃批次挡住
+  await expectRevert(airdrop.connect(recorder2).openBatch(), "not recorder");
+  await (await exec("addRecorder", [await addr(recorder2)])).wait();
+  // ganache 的 estimateGas 用父块状态：刚改完权限需显式 gasLimit 绕过估算
   await expectRevert(
-    airdrop.connect(recorder).freeze(id, ethers.ZeroHash, "u"),
-    "confirmer is recorder"
+    airdrop.connect(recorder2).openBatch({ gasLimit: 500000 }),
+    "active batch exists"
   );
 });
 
-test("资金入口：金额必须等于 frozenTotal，余额必须为 0，非活跃批次拒收", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id = await frozenBatch([[await addr(alice), 1000], [await addr(bob), 250]]);
+test("确认：仅接收人可确认，不可重复，可撤销；达双阈值自动 seal", async () => {
+  await deploy();
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 100],
+    [await addr(carol), 100],
+    [await addr(dave), 100],
+    [await addr(rando), 100],
+  ];
+  const { id } = await publishedBatch(entries);
+
+  // 非接收人不能确认
+  await expectRevert(airdrop.connect(erin).confirm(id), "not recipient");
+  // 第一条确认：20% 地址、20% 金额，不达 50% 金额阈值
+  await (await airdrop.connect(alice).confirm(id)).wait();
+  let v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_CONFIRMING);
+  assert.equal(v.confirmedAddrCount, 1n);
+  assert.equal(v.confirmedAmount, 100n);
+  assert.ok(await airdrop.hasConfirmed(id, await addr(alice)));
+  let e = await airdrop.getEntryOf(id, await addr(alice));
+  assert.equal(e.exists, true);
+  assert.equal(e.amount, 100n);
+  assert.equal(e.confirmed, true);
+
+  // 重复确认被拒
+  await expectRevert(airdrop.connect(alice).confirm(id), "already confirmed");
+
+  // 撤销后计数回落，可再次确认
+  await (await airdrop.connect(alice).revokeConfirmation(id)).wait();
+  v = await airdrop.getBatchBasic(id);
+  assert.equal(v.confirmedAddrCount, 0n);
+  assert.equal(v.confirmedAmount, 0n);
+  assert.ok(!(await airdrop.hasConfirmed(id, await addr(alice))));
+  await expectRevert(airdrop.connect(alice).revokeConfirmation(id), "not confirmed");
+  await (await airdrop.connect(alice).confirm(id)).wait();
+
+  // 确认第 2 条：40% 地址、40% 金额，仍未封存
+  await (await airdrop.connect(bob).confirm(id)).wait();
+  assert.equal(await stateOf(id), S_CONFIRMING);
+  // 第 3 条：60% 地址、60% 金额 → 自动封存
+  await (await airdrop.connect(carol).confirm(id)).wait();
+  v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_SEALED);
+  assert.equal(v.forcedSeal, false);
+  assert.ok(v.sealedAt > 0n);
+  assert.equal(v.confirmedAddrCount, 3n);
+  assert.equal(v.confirmedAmount, 300n);
+
+  // 封存后确认/撤销均不可
+  await expectRevert(airdrop.connect(dave).confirm(id), "not confirming");
+  await expectRevert(airdrop.connect(alice).revokeConfirmation(id), "not confirming");
+  // trySeal 重复触发被拒
+  await expectRevert(airdrop.connect(rando).trySeal(id), "not confirming");
+});
+
+test("双阈值：金额比例不足时，地址比例再高也不封存", async () => {
+  await deploy();
+  // total = 1000；前 4 个小户合计 400（40% 金额），地址占 80%
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 100],
+    [await addr(carol), 100],
+    [await addr(dave), 100],
+    [await addr(rando), 600],
+  ];
+  const { id } = await publishedBatch(entries);
+  for (const s of [alice, bob, carol, dave]) {
+    await (await airdrop.connect(s).confirm(id)).wait();
+  }
+  let v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_CONFIRMING);
+  assert.equal(v.confirmedAddrCount, 4n);
+  assert.equal(v.confirmedAmount, 400n);
+
+  // 大户确认：金额达 50%，同一 tx 自动封存
+  await (await airdrop.connect(rando).confirm(id)).wait();
+  v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_SEALED);
+  assert.equal(v.confirmedAmount, 1000n);
+});
+
+test("双阈值：地址比例不足时，金额比例再高也不封存（阈值可调）", async () => {
+  await deploy();
+  // 把地址阈值调到 40%，金额阈值 20%
+  await (await exec("setConfirmThresholds", [4000, 2000])).wait();
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 100],
+    [await addr(carol), 100],
+    [await addr(dave), 100],
+    [await addr(rando), 100],
+  ];
+  const { id } = await publishedBatch(entries);
+  await (await airdrop.connect(alice).confirm(id)).wait();
+  // 20% 地址 < 40%，20% 金额已达标 → 不封存
+  assert.equal(await stateOf(id), S_CONFIRMING);
+  await (await airdrop.connect(bob).confirm(id)).wait();
+  // 40% 地址 + 40% 金额 → 封存
+  assert.equal(await stateOf(id), S_SEALED);
+});
+
+test("参数快照：owner 改阈值/延时只影响之后 publish 的批次", async () => {
+  await deploy();
+  await (await exec("setConfirmThresholds", [4000, 3000])).wait();
+  await (await exec("setDelays", [HOUR, 2 * DAY])).wait();
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 100],
+    [await addr(carol), 100],
+    [await addr(dave), 100],
+    [await addr(rando), 100],
+  ];
+  const { id: id1 } = await publishedBatch(entries);
+  let v = await airdrop.getBatchBasic(id1);
+  assert.equal(v.addrThresholdBps, 4000n);
+  assert.equal(v.amountThresholdBps, 3000n);
+  assert.equal(v.sealDelay, BigInt(HOUR));
+  assert.equal(v.forceSealDelay, BigInt(2 * DAY));
+
+  await (await exec("setConfirmThresholds", [2000, 5000])).wait();
+  await (await exec("setDelays", [2 * HOUR, 3 * DAY])).wait();
+
+  // 旧批次快照不变
+  v = await airdrop.getBatchBasic(id1);
+  assert.equal(v.addrThresholdBps, 4000n);
+  assert.equal(v.amountThresholdBps, 3000n);
+  assert.equal(v.sealDelay, BigInt(HOUR));
+  assert.equal(v.forceSealDelay, BigInt(2 * DAY));
+
+  // 撤回发布后另开新批次，使用新参数
+  await (await airdrop.connect(recorder).unpublish(id1)).wait();
+  const { id: id2 } = await publishedBatch(entries);
+  v = await airdrop.getBatchBasic(id2);
+  assert.equal(v.addrThresholdBps, 2000n);
+  assert.equal(v.amountThresholdBps, 5000n);
+  assert.equal(v.sealDelay, BigInt(2 * HOUR));
+  assert.equal(v.forceSealDelay, BigInt(3 * DAY));
+});
+
+test("unpublish：封存前录入人可撤回发布并清空确认，重发后需重新确认", async () => {
+  await deploy();
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 100],
+    [await addr(carol), 100],
+    [await addr(dave), 100],
+    [await addr(rando), 100],
+  ];
+  const { id } = await publishedBatch(entries);
+  await (await airdrop.connect(alice).confirm(id)).wait();
+  assert.equal((await airdrop.getBatchBasic(id)).confirmedAddrCount, 1n);
+
+  await expectRevert(airdrop.connect(rando).unpublish(id), "not batch recorder");
+  await (await airdrop.connect(recorder).unpublish(id)).wait();
+  let v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_DRAFT);
+  assert.equal(v.confirmedAddrCount, 0n);
+  assert.equal(await airdrop.activeBatchId(), 0n);
+  assert.ok(!(await airdrop.hasConfirmed(id, await addr(alice))));
+
+  // 可继续修订后重新发布
+  await (await airdrop.connect(recorder).appendEntries(id, [await addr(erin)], [50])).wait();
+  await publishBatch(id, "https://example.com/v2");
+  v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_CONFIRMING);
+  assert.equal(v.count, 6n);
+  assert.equal(v.confirmedAddrCount, 0n);
+
+  // 旧确认失效，alice 需重新确认
+  await expectRevert(airdrop.connect(alice).revokeConfirmation(id), "not confirmed");
+  await (await airdrop.connect(alice).confirm(id)).wait();
+  assert.ok(await airdrop.hasConfirmed(id, await addr(alice)));
+});
+
+test("资金入口：仅 Sealed、金额等于 total、余额必须为 0", async () => {
+  await deploy();
+  const entries = [[await addr(alice), 1000], [await addr(bob), 250]];
+  const { id } = await publishedBatch(entries);
   const target = await airdrop.getAddress();
-  // 金额不符
-  await expectRevert(owner.sendTransaction({ to: target, value: 1249 }), "amount != frozen total");
-  await expectRevert(owner.sendTransaction({ to: target, value: 1251 }), "amount != frozen total");
-  // 正确金额
+  // Confirming 阶段拒收
+  await expectRevert(owner.sendTransaction({ to: target, value: 1250 }), "not sealed");
+
+  await (await airdrop.connect(alice).confirm(id)).wait(); // 1000/1250=80%，自动封存
+  assert.equal(await stateOf(id), S_SEALED);
+
+  await expectRevert(owner.sendTransaction({ to: target, value: 1249 }), "amount != total");
+  await expectRevert(owner.sendTransaction({ to: target, value: 1251 }), "amount != total");
   await (await owner.sendTransaction({ to: target, value: 1250 })).wait();
   let v = await airdrop.getBatchBasic(id);
   assert.ok(v.funded);
   assert.equal((await bal()).j, 1250n);
-  // 重复转入被拒
-  await expectRevert(owner.sendTransaction({ to: target, value: 1250 }), "contract not empty");
+
+  // 重复转入被拒（余额先不等于 msg.value）
   await expectRevert(owner.sendTransaction({ to: target, value: 1 }), "contract not empty");
+  await expectRevert(owner.sendTransaction({ to: target, value: 1250 }), "contract not empty");
+
+  // 无活跃批次拒收
+  await deploy();
+  await expectRevert(owner.sendTransaction({ to: await airdrop.getAddress(), value: 1 }), "no active batch");
 });
 
-test("资金入口：无活跃批次时拒收 J", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const target = await airdrop.getAddress();
-  await expectRevert(owner.sendTransaction({ to: target, value: 1 }), "no active batch");
-});
-
-test("执行：挑战期内不可执行，期后任何人可执行；先包 WJ 再逐条推送；清零后 Executed", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id = await frozenBatch([
+test("执行：seal 延时内不可执行，期满任何人可执行；先包 WJ 再逐条推送；清零后 Executed", async () => {
+  await deploy();
+  const id = await sealedBatch([
     [await addr(alice), 1000],
     [await addr(bob), 250],
     [await addr(carol), 500],
   ]);
   await fund(id);
-  await expectRevert(airdrop.connect(rando).execute(id, 10), "challenge period");
+  await expectRevert(airdrop.connect(rando).execute(id, 10), "seal delay");
 
   await increase(72 * HOUR - 10);
-  await expectRevert(airdrop.connect(rando).execute(id, 10), "challenge period");
+  await expectRevert(airdrop.connect(rando).execute(id, 10), "seal delay");
   await increase(11);
 
-  // 任何人可执行
   await (await airdrop.connect(rando).execute(id, 10, { gasLimit: 3000000 })).wait();
   assert.equal(await wj.balanceOf(await addr(alice)), 1000n);
   assert.equal(await wj.balanceOf(await addr(bob)), 250n);
   assert.equal(await wj.balanceOf(await addr(carol)), 500n);
   const v = await airdrop.getBatchBasic(id);
-  assert.equal(v.state, 3n); // Executed
+  assert.equal(v.state, S_EXECUTED);
   assert.equal(v.paidCount, 3n);
   assert.equal(v.paidAmount, 1750n);
   assert.equal(v.nextIndex, 3n);
@@ -285,12 +472,11 @@ test("执行：挑战期内不可执行，期后任何人可执行；先包 WJ �
   assert.equal(b.j, 0n);
   assert.equal(b.wj, 0n);
   assert.equal(await airdrop.activeBatchId(), 0n);
-  // 再次执行被拒
-  await expectRevert(airdrop.connect(rando).execute(id, 1), "not frozen");
+  await expectRevert(airdrop.connect(rando).execute(id, 1), "not sealed");
 });
 
 test("执行：分片执行（每片 2 条），记录进度且不重放", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
+  await deploy();
   const entries = [
     [await addr(alice), 100],
     [await addr(bob), 200],
@@ -298,7 +484,7 @@ test("执行：分片执行（每片 2 条），记录进度且不重放", async
     [await addr(dave), 400],
     [await addr(rando), 500],
   ];
-  const id = await frozenBatch(entries);
+  const id = await sealedBatch(entries);
   await fund(id);
   await increase(72 * HOUR + 1);
 
@@ -306,28 +492,27 @@ test("执行：分片执行（每片 2 条），记录进度且不重放", async
   let v = await airdrop.getBatchBasic(id);
   assert.equal(v.nextIndex, 2n);
   assert.equal(v.paidCount, 2n);
-  assert.equal(v.state, 1n); // 仍 Frozen，执行中
+  assert.equal(v.state, S_SEALED);
   assert.equal(await wj.balanceOf(await addr(alice)), 100n);
   assert.equal(await wj.balanceOf(await addr(carol)), 0n);
-  // 中途不合法参数
+
   await expectRevert(airdrop.connect(rando).execute(id, 0), "bad maxEntries");
   await expectRevert(airdrop.connect(rando).execute(id, 201), "bad maxEntries");
 
   await (await airdrop.connect(rando).execute(id, 2)).wait();
   await (await airdrop.connect(rando).execute(id, 2)).wait();
   v = await airdrop.getBatchBasic(id);
-  assert.equal(v.state, 3n);
+  assert.equal(v.state, S_EXECUTED);
   assert.equal(v.paidCount, 5n);
   assert.equal(await wj.balanceOf(await addr(rando)), 500n);
-  // 重复执行不会重复付款
-  await expectRevert(airdrop.connect(rando).execute(id, 1), "not frozen");
+  await expectRevert(airdrop.connect(rando).execute(id, 1), "not sealed");
   assert.equal(await wj.balanceOf(await addr(alice)), 100n);
   assert.equal((await bal()).wj, 0n);
 });
 
 test("失败地址：跳过并 emit，余额留待 owner sweep，其他地址不受影响", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id = await frozenBatch([
+  await deploy();
+  const id = await sealedBatch([
     [await addr(alice), 100],
     [await addr(bob), 200],
     [await addr(carol), 300],
@@ -345,19 +530,19 @@ test("失败地址：跳过并 emit，余额留待 owner sweep，其他地址不
   assert.equal(failedEvents[0].args.to, await addr(bob));
 
   let v = await airdrop.getBatchBasic(id);
-  assert.equal(v.state, 3n); // Executed
+  assert.equal(v.state, S_EXECUTED);
   assert.equal(v.paidCount, 2n);
   assert.equal(v.paidAmount, 400n);
   assert.equal(v.failedCount, 1n);
   assert.equal(v.failedAmount, 200n);
   assert.equal(await wj.balanceOf(await addr(alice)), 100n);
   assert.equal(await wj.balanceOf(await addr(carol)), 300n);
-  assert.equal((await bal()).wj, 200n); // 留在合约待 sweep
+  assert.equal((await bal()).wj, 200n);
   assert.equal(await airdrop.activeBatchId(), id);
-  // 非 owner 不能 sweep；活跃批次未清，不能开新期
+
   await expectRevert(airdrop.connect(rando).sweep(id), "not owner");
   await expectRevert(airdrop.connect(recorder).openBatch(), "active batch exists");
-  // owner sweep：WJ 解包为 J 退回 owner
+
   const before = await jbal(await multisig.getAddress());
   await (await exec("sweep", [id])).wait();
   const after = await jbal(await multisig.getAddress());
@@ -365,39 +550,147 @@ test("失败地址：跳过并 emit，余额留待 owner sweep，其他地址不
   assert.equal((await bal()).wj, 0n);
   assert.equal((await bal()).j, 0n);
   assert.equal(await airdrop.activeBatchId(), 0n);
-  // 解封后重试（本期已 Executed，不重放；下一期补发）
+
   await (await wj.setBlocked(await addr(bob), false)).wait();
-  await expectRevert(airdrop.connect(rando).execute(id, 1), "not frozen");
+  await expectRevert(airdrop.connect(rando).execute(id, 1), "not sealed");
 });
 
-test("cancel：挑战期内 owner 可取消并自动退款；期后/已执行不可取消", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id = await frozenBatch([[await addr(alice), 777]]);
+test("forceSeal：owner 需等 forceSealDelay；强制封存后仍走 sealDelay，不直接放行", async () => {
+  await deploy();
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 100],
+    [await addr(carol), 100],
+    [await addr(dave), 100],
+    [await addr(rando), 100],
+  ];
+  const { id } = await publishedBatch(entries);
+  await (await airdrop.connect(alice).confirm(id)).wait(); // 20% 地址 / 20% 金额，未达阈值
+  assert.equal(await stateOf(id), S_CONFIRMING);
+
+  await expectRevert(airdrop.connect(rando).forceSeal(id, "x"), "not owner");
+  await expectRevert(exec("forceSeal", [id, "确认不足"]), "force seal too early");
+
+  await increase(7 * DAY - 1);
+  await expectRevert(exec("forceSeal", [id, "确认不足"]), "force seal too early");
+  await increase(10);
+  await (await exec("forceSeal", [id, "确认不足"], { gasLimit: 500000 })).wait();
+  let v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_SEALED);
+  assert.equal(v.forcedSeal, true);
+  assert.equal(v.confirmedAddrCount, 1n);
+  assert.equal(v.confirmedAmount, 100n);
+  assert.ok(v.sealedAt > 0n);
+
   await fund(id);
+  await expectRevert(airdrop.connect(rando).execute(id, 10), "seal delay");
+  await increase(72 * HOUR + 100);
+  await (await airdrop.connect(rando).execute(id, 10, { gasLimit: 3000000 })).wait();
+  v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_EXECUTED);
+  assert.equal(v.paidCount, 5n);
+  await expectRevert(exec("forceSeal", [id, "x"]), "not confirming");
+});
+
+test("unseal：owner 撤销封存退回 Draft、退款、清空确认，录入人可修订后重走流程", async () => {
+  await deploy();
+  const entries = [
+    [await addr(alice), 100],
+    [await addr(bob), 200],
+    [await addr(carol), 300],
+  ];
+  const id = await sealedBatch(entries);
+  await fund(id);
+  assert.equal((await bal()).j, 600n);
+
+  await expectRevert(airdrop.connect(rando).unseal(id), "not owner");
+  const before = await jbal(await multisig.getAddress());
+  await (await exec("unseal", [id])).wait();
+  const after = await jbal(await multisig.getAddress());
+  assert.equal(after - before, 600n);
+
+  let v = await airdrop.getBatchBasic(id);
+  assert.equal(v.state, S_DRAFT);
+  assert.equal(v.funded, false);
+  assert.equal(v.sealedAt, 0n);
+  assert.equal(v.confirmedAddrCount, 0n);
+  assert.equal(v.confirmedAmount, 0n);
+  assert.equal(await airdrop.activeBatchId(), 0n);
+  assert.equal((await bal()).j, 0n);
+  assert.ok(!(await airdrop.hasConfirmed(id, await addr(alice))));
+  assert.equal(await airdrop.getBatchUri(id), "");
+
+  // 录入人可修订
+  await (await airdrop.connect(recorder).appendEntries(id, [await addr(dave)], [50])).wait();
+  v = await airdrop.getBatchBasic(id);
+  assert.equal(v.total, 650n);
+  assert.equal(v.count, 4n);
+  // 重发后旧确认无效，需重新确认；dave 也需确认
+  await publishBatch(id, "https://example.com/revised");
+  await expectRevert(airdrop.connect(alice).revokeConfirmation(id), "not confirmed");
+  // 重新确认直到封存（4 条：alice100 16.7%，bob200 30.8%，carol300 46.2%，dave50 7.7%）
+  // 按顺序确认 alice → bob → carol：累计 600/650=92% 金额、3/4=75% 地址 → 封存
+  for (const s of [alice, bob, carol]) {
+    if ((await stateOf(id)) === S_SEALED) break;
+    await (await airdrop.connect(s).confirm(id)).wait();
+  }
+  assert.equal(await stateOf(id), S_SEALED);
+  await fund(id);
+  await increase(72 * HOUR + 1);
+  await (await airdrop.connect(rando).execute(id, 10)).wait();
+  assert.equal(await wj.balanceOf(await addr(dave)), 50n);
+});
+
+test("执行开始后禁止 unseal / cancel；unseal/cancel 非 owner 不可", async () => {
+  await deploy();
+  const id = await sealedBatch([
+    [await addr(alice), 100],
+    [await addr(bob), 200],
+    [await addr(carol), 300],
+  ]);
+  await fund(id);
+  await increase(72 * HOUR + 1);
+  await (await airdrop.connect(rando).execute(id, 1)).wait();
+  let v = await airdrop.getBatchBasic(id);
+  assert.equal(v.nextIndex, 1n);
+  assert.equal(v.state, S_SEALED);
+
+  await expectRevert(airdrop.connect(rando).unseal(id), "not owner");
   await expectRevert(airdrop.connect(rando).cancel(id), "not owner");
+  await expectRevert(exec("unseal", [id]), "execution started");
+  await expectRevert(exec("cancel", [id]), "execution started");
+
+  await (await airdrop.connect(rando).execute(id, 10)).wait();
+  assert.equal(await stateOf(id), S_EXECUTED);
+});
+
+test("cancel：owner 可在 Confirming/Sealed（首次执行前）取消并退款，不受 72h 限制", async () => {
+  await deploy();
+  // Confirming 阶段取消
+  const a = await publishedBatch([[await addr(alice), 111]]);
+  await expectRevert(airdrop.connect(rando).cancel(a.id), "not owner");
+  await (await exec("cancel", [a.id])).wait();
+  assert.equal(await stateOf(a.id), S_CANCELLED);
+  assert.equal(await airdrop.activeBatchId(), 0n);
+
+  // Sealed + 已转入 + 已过延时，但尚未执行 → 仍可取消并退款
+  const id = await sealedBatch([[await addr(alice), 777]]);
+  await fund(id);
+  await increase(100 * HOUR);
   const before = await jbal(await multisig.getAddress());
   await (await exec("cancel", [id])).wait();
   const after = await jbal(await multisig.getAddress());
   assert.equal(after - before, 777n);
-  const v = await airdrop.getBatchBasic(id);
-  assert.equal(v.state, 2n); // Cancelled
+  assert.equal(await stateOf(id), S_CANCELLED);
   assert.equal(await airdrop.activeBatchId(), 0n);
   assert.equal((await bal()).j, 0n);
-  // 已取消批次不能执行
-  await increase(72 * HOUR + 1);
-  await expectRevert(airdrop.connect(rando).execute(id, 1), "not frozen");
-  // 挑战期后不可 cancel
-  const id2 = await frozenBatch([[await addr(alice), 123]]);
-  await fund(id2);
-  await increase(72 * HOUR + 1);
-  await expectRevert(exec("cancel", [id2]), "challenge passed");
+  await expectRevert(airdrop.connect(rando).execute(id, 1), "not sealed");
 });
 
-test("超时：冻结后超过 72h+30d 无人执行，owner 可 sweep 回收（未转入也可作废）", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id = await frozenBatch([[await addr(alice), 999]]);
+test("超时：封存后超过 sealDelay + 30d 无人执行，owner 可 sweep 回收", async () => {
+  await deploy();
+  const id = await sealedBatch([[await addr(alice), 999]]);
   await fund(id);
-  // 临界点前不可 sweep
   await increase(72 * HOUR + 30 * DAY - 100);
   await expectRevert(exec("sweep", [id]), "not sweepable");
   await increase(101);
@@ -406,86 +699,46 @@ test("超时：冻结后超过 72h+30d 无人执行，owner 可 sweep 回收（�
   const after = await jbal(await multisig.getAddress());
   assert.equal(after - before, 999n);
   const v = await airdrop.getBatchBasic(id);
-  assert.equal(v.state, 2n); // Cancelled
+  assert.equal(v.state, S_CANCELLED);
   assert.equal(await airdrop.activeBatchId(), 0n);
 });
 
-test("跨期串行：活跃期未清不能开新期；清零后新期可开，旧期数据保留", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const id1 = await frozenBatch([[await addr(alice), 100], [await addr(bob), 200]]);
+test("跨期串行与视图：活跃期未清不能开新期；清零后新期可开，旧期数据保留", async () => {
+  await deploy();
+  const id1 = await sealedBatch([[await addr(alice), 100], [await addr(bob), 200]]);
   await expectRevert(airdrop.connect(recorder).openBatch(), "active batch exists");
   await fund(id1);
+  assert.equal(await airdrop.isExecutable(id1), false); // 延时未到
   await increase(72 * HOUR + 1);
+  assert.equal(await airdrop.isExecutable(id1), true);
   await (await airdrop.connect(rando).execute(id1, 10)).wait();
+  assert.equal(await airdrop.isExecutable(id1), false);
+  assert.equal(await airdrop.activeBatchId(), 0n);
 
   // 第二期
-  const id2 = await newBatch([[await addr(carol), 300], [await addr(dave), 400]]);
+  const id2 = await sealedBatch([[await addr(carol), 300], [await addr(dave), 400]]);
   assert.equal(id2, 2n);
-  await (await airdrop.connect(confirmer).freeze(id2, ethers.ZeroHash, "u2")).wait();
   await fund(id2);
   await increase(72 * HOUR + 1);
   await (await airdrop.connect(rando).execute(id2, 10)).wait();
   assert.equal(await wj.balanceOf(await addr(carol)), 300n);
 
-  // 旧期数据可查
+  // 旧期数据与视图
   const v1 = await airdrop.getBatchBasic(id1);
   assert.equal(v1.total, 300n);
-  assert.equal(v1.state, 3n);
+  assert.equal(v1.state, S_EXECUTED);
   const [tos1, amts1] = await airdrop.getEntries(id1, 0, 10);
   assert.equal(tos1.length, 2);
   assert.equal(amts1[0], 100n);
-  // 一次金额对得上
+  const [tosPage, amtsPage] = await airdrop.getEntries(id1, 1, 5);
+  assert.deepEqual(tosPage, [await addr(bob)]);
+  assert.deepEqual(amtsPage, [200n]);
+  const entry = await airdrop.getEntryOf(id1, await addr(alice));
+  assert.equal(entry.exists, true);
+  assert.equal(entry.amount, 100n);
+  assert.equal(entry.confirmed, true);
   assert.equal(await wj.balanceOf(await addr(alice)) + await wj.balanceOf(await addr(bob)), 300n);
 });
-
-test("角色变更只影响新建批次：已冻结批次保留原录入人，确认人资格按当期状态判定", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer), await addr(confirmer2)]);
-  const id = await newBatch([[await addr(alice), 100]]);
-  await (await airdrop.connect(recorder).appendEntries(id, [await addr(bob)], [50])).wait();
-  // 撤销录入人后，其原 Draft 批次不能再追加
-  await (await exec("removeRecorder", [await addr(recorder)])).wait();
-  await expectRevert(
-    airdrop.connect(recorder).appendEntries(id, [await addr(carol)], [1]),
-    "not recorder"
-  );
-  // 重新加回后可继续
-  await (await exec("addRecorder", [await addr(recorder)])).wait();
-  await (await airdrop.connect(recorder).appendEntries(id, [await addr(carol)], [25])).wait();
-  // 确认人被移除后不可 freeze
-  await (await exec("removeConfirmer", [await addr(confirmer)])).wait();
-  await expectRevert(airdrop.connect(confirmer).freeze(id, ethers.ZeroHash, "u"), "not confirmer");
-  await (await airdrop.connect(confirmer2).freeze(id, ethers.ZeroHash, "u")).wait();
-  const v = await airdrop.getBatchBasic(id);
-  assert.equal(v.total, 175n);
-  assert.equal(v.recorder, await addr(recorder));
-  assert.equal(v.confirmer, await addr(confirmer2));
-});
-
-test("getEntries 分页与 isExecutable 辅助视图", async () => {
-  await deploy(signers, [await addr(recorder)], [await addr(confirmer)]);
-  const entries = [
-    [await addr(alice), 1],
-    [await addr(bob), 2],
-    [await addr(carol), 3],
-  ];
-  const id = await frozenBatch(entries);
-  const [tos, amts] = await airdrop.getEntries(id, 1, 2);
-  assert.deepEqual(tos, [await addr(bob), await addr(carol)]);
-  assert.deepEqual(amts, [2n, 3n]);
-  assert.equal(await airdrop.isExecutable(id), false); // 未转入
-  await fund(id);
-  assert.equal(await airdrop.isExecutable(id), false); // 挑战期未过
-  await increase(72 * HOUR + 1);
-  assert.equal(await airdrop.isExecutable(id), true);
-  await (await airdrop.connect(rando).execute(id, 10)).wait();
-  assert.equal(await airdrop.isExecutable(id), false);
-});
-
-// 辅助：创建一个空 Draft 批次（需要已有录入人）
-async function newBatch2Empty() {
-  await (await airdrop.connect(recorder).openBatch()).wait();
-  return await airdrop.nextBatchId();
-}
 
 // ---------------------------------------------------------------------------
 
@@ -499,7 +752,7 @@ async function newBatch2Empty() {
       console.log(`  ✓ ${t.name}`);
       pass++;
     } catch (e) {
-      console.error(`  ✗ ${t.name}\n    ${revertText(e).slice(0, 400)}`);
+      console.error(`  ✗ ${t.name}\n    ${revertText(e).slice(0, 500)}`);
       if (process.env.DEBUG_ERR) console.error("   stack:", (e.stack || "").split("\n").slice(0, 16).join("\n"));
       fail++;
     }

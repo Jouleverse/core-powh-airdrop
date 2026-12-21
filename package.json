@@ -1,7 +1,7 @@
 {
   "name": "core-powh-airdrop",
-  "version": "1.0.0",
-  "description": "Core PoWh 激励发放合约（JIPS#16）：推送式 · 72h 挑战期 · 数资分离",
+  "version": "2.0.0",
+  "description": "Core PoWh 激励发放合约（JIPS#16 v2）：接收人确认 · 自动封存 · 数资分离",
   "main": "index.js",
   "directories": {
     "test": "test"
