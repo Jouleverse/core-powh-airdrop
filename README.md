@@ -18,6 +18,7 @@ node scripts/verify_calldata_tool.js   # calldata 工具页自检（9 项）
 - `tools/calldata-tool.html` — 纯前端 calldata 构建/解码复核工具（读批次数据 → 生成 append/publish/转入/execute → 解码对照）。用法与数据规范见 `docs/calldata-tool.md`
 - `scripts/sync_abi.js` — 合约改动后把 ABI 同步进工具页（防漂移）
 - `docs/wj-interface-check.md` — WJ 接口源码核对记录
+- `docs/operations-manual.md` — 操作手册初稿（录入→确认→冻结→72h→转入→分片执行→对账，含异常路径与 revert 对照）
 
 ## 角色与分工
 
