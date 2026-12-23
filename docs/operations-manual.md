@@ -182,7 +182,7 @@ execute(batchId, maxEntries)   // maxEntries 1..200
    - `nextIndex == count`、`state == Executed`
 3. **逐条核对**：按 `Payment` 与 `PaymentFailed` 事件导出 `(index,to,amount)`，与发布名单逐条比对；`Payment` 条数/金额应等于 `paidCount/paidAmount`，失败列表单独留档。
 4. **链上余额核对**：随机抽取若干 `Payment` 收款地址，查 WJ `balanceOf` 变化（或转账记录）；确认 WJ 合约内本合约余额为 0（无失败时）。
-5. **失败地址处理**：`PaymentFailed` 列表 + `failedAmount` 留档；owner `sweep(batchId)` 回收余额（事件 `Swept`），下一期以补发名单重新走流程（需重新录入/确认，不自动重试）。
+5. **失败地址处理**：`PaymentFailed` 列表 + `failedAmount` 留档；owner `sweep(batchId)` 回收余额（事件 `Swept`），下一期以补发名单重新走流程（需重新录入/确认，不自动重试；该路径已由测试「失败地址补发」覆盖）。
 6. **归档**：本期 `batchId`、`dataHash`、`dataUri`、publish/seal/fund/execute/sweep 各 tx hash、对账表、失败清单。
 
 ---
@@ -233,7 +233,7 @@ execute(batchId, maxEntries)   // maxEntries 1..200
 cd projects/core-powh-airdrop
 npm install
 node scripts/compile.js
-node test/airdrop.test.js           # 18 项合约测试，含全流程与异常路径
+node test/airdrop.test.js           # 19 项合约测试，含全流程与异常路径
 node scripts/verify_calldata_tool.js  # 9 项工具页自检
 ```
 
@@ -247,7 +247,7 @@ node scripts/verify_calldata_tool.js  # 9 项工具页自检
 - [ ] 初始名单：试点期录入人/确认人、多签人快照 —— 待教链确认
 - [ ] 本期阈值是否就用 20%/50%、`sealDelay` 72h、`forceSealDelay` 7d
 - [ ] 确认期的通知渠道与目标参与率（决定 forceSeal 兜底触发时点）
-- [ ] 失败地址补发是否沿用「下一期重新录入」流程并保留失败清单模板
+- [ ] 失败地址补发是否沿用「下一期重新录入」流程（流程已测试覆盖）并保留失败清单模板
 
 ---
 
