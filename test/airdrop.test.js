@@ -555,6 +555,47 @@ test("失败地址：跳过并 emit，余额留待 owner sweep，其他地址不
   await expectRevert(airdrop.connect(rando).execute(id, 1), "not sealed");
 });
 
+test("失败地址补发：sweep 后下期重新录入同一地址并成功发放，原期记录保留", async () => {
+  await deploy();
+  const id1 = await sealedBatch([
+    [await addr(alice), 100],
+    [await addr(bob), 200],
+    [await addr(carol), 300],
+  ]);
+  await fund(id1);
+  await increase(72 * HOUR + 1);
+  await (await wj.setBlocked(await addr(bob), true)).wait();
+  await (await airdrop.connect(rando).execute(id1, 10)).wait();
+  await (await exec("sweep", [id1])).wait();
+  assert.equal(await wj.balanceOf(await addr(bob)), 0n);
+  assert.equal(await airdrop.activeBatchId(), 0n);
+
+  // 解除故障后，下一期按补发名单重新录入（不自动重试，需重新 confirm）
+  await (await wj.setBlocked(await addr(bob), false)).wait();
+  const id2 = await sealedBatch([[await addr(bob), 200]]);
+  assert.equal(id2, 2n);
+  const v1 = await airdrop.getBatchBasic(id1);
+  assert.equal(v1.total, 600n);
+  assert.equal(v1.paidAmount, 400n);
+  assert.equal(v1.failedAmount, 200n);
+  const oldEntry = await airdrop.getEntryOf(id1, await addr(bob));
+  assert.equal(oldEntry.exists, true);
+  assert.equal(oldEntry.amount, 200n);
+
+  await fund(id2);
+  await increase(72 * HOUR + 1);
+  await (await airdrop.connect(rando).execute(id2, 10)).wait();
+  const v2 = await airdrop.getBatchBasic(id2);
+  assert.equal(v2.state, S_EXECUTED);
+  assert.equal(v2.paidCount, 1n);
+  assert.equal(v2.paidAmount, 200n);
+  assert.equal(v2.failedCount, 0n);
+  assert.equal(await wj.balanceOf(await addr(bob)), 200n);
+  assert.equal((await bal()).wj, 0n);
+  assert.equal((await bal()).j, 0n);
+  assert.equal(await airdrop.activeBatchId(), 0n);
+});
+
 test("forceSeal：owner 需等 forceSealDelay；强制封存后仍走 sealDelay，不直接放行", async () => {
   await deploy();
   const entries = [
